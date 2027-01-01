@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Soap Slice</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#FFE9D6;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+canvas{display:block;width:100vw;height:100vh;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+'use strict';
+// === CLIENT CUSTOMIZATION CONSTANTS (edit these two, then run: node build.mjs) ===
+var STORE_URL = "https://example.com/store";
+var BRAND_NAME = "Soap Slice";
+// ================================================================================
+
+var AD_NETWORK = "applovin";
+var canvas = document.getElementById('c');
+var ctx = canvas.getContext('2d');
+var W = 360, H = 640, dpr = 1;
+var TAU = Math.PI * 2;
+
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function easeOutBack(t) { var c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+function rr(x, y, w, h, r) {
+  r = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function ell(x, y, rx, ry) { ctx.beginPath(); ctx.ellipse(x, y, Math.max(0.1, rx), Math.max(0.1, ry), 0, 0, TAU); }
+function font(w, s) { return w + ' ' + Math.round(s) + 'px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif'; }
+function fitSize(txt, maxW, base, weight) {
+  var s = base;
+  ctx.font = font(weight || 900, s);
+  while (ctx.measureText(txt).width > maxW && s > 12) { s -= 1; ctx.font = font(weight || 900, s); }
+  return s;
+}
+function drawText(txt, x, y, size, color, weight, strokeC, strokeW, align) {
+  ctx.save();
+  ctx.font = font(weight || 800, size);
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'middle';
+  if (strokeC) { ctx.lineJoin = 'round'; ctx.lineWidth = strokeW || size * 0.18; ctx.strokeStyle = strokeC; ctx.strokeText(txt, x, y); }
+  ctx.fillStyle = color; ctx.fillText(txt, x, y);
+  ctx.restore();
+}
+function star(x, y, r, color) {
+  ctx.save(); ctx.fillStyle = color; ctx.beginPath();
+  for (var i = 0; i < 8; i++) {
+    var a = i * Math.PI / 4 - Math.PI / 2, rad = (i % 2 === 0) ? r : r * 0.38;
+    if (i === 0) ctx.moveTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+    else ctx.lineTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+  }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+
+// ---------- Audio (WebAudio procedural, strictly unlocked on first real user gesture) ----------
+var actx = null, audioUnlocked = false, muted = false, noiseBuf = null;
+function unlockAudio() {
+  if (muted) return;
+  try {
+    if (!actx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      actx = new AC();
+    }
+    if (actx.state === 'suspended') actx.resume();
+    audioUnlocked = true;
+  } catch (e) {}
+}
+function muteAudio() { try { if (actx && actx.state === 'running') actx.suspend(); } catch (e) {} }
+function resumeAudio() { if (audioUnlocked && !muted) { try { if (actx && actx.state === 'suspended') actx.resume(); } catch (e) {} } }
+function tone(f0, f1, dur, type, vol, delay) {
+  if (!actx || actx.state !== 'running' || !audioUnlocked || muted) return;
+  try {
+    var t = actx.currentTime + (delay || 0);
+    var o = actx.createOscillator(), g = actx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(actx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) {}
+}
+function crunchSound() {
+  if (!actx || actx.state !== 'running' || !audioUnlocked || muted) return;
+  try {
+    if (!noiseBuf) {
+      noiseBuf = actx.createBuffer(1, Math.floor(actx.sampleRate * 0.18), actx.sampleRate);
+      var d = noiseBuf.getChannelData(0);
+      for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 1.6);
+    }
+    var src = actx.createBufferSource(); src.buffer = noiseBuf;
+    var bp = actx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 2600; bp.Q.value = 1.2;
+    var g = actx.createGain(); g.gain.value = 0.28;
+    src.connect(bp); bp.connect(g); g.connect(actx.destination);
+    src.start();
+  } catch (e) {}
+  tone(660, 1320, 0.12, 'triangle', 0.12, 0);
+  tone(990, 1480, 0.14, 'sine', 0.09, 0.05);
+}
+
+// ---------- Game state ----------
+var FLAVORS = [
+  { name: 'Berry Milk', skin: '#FF5C8A', light: '#FF85A8', side: '#D93B69', core: '#FFF4D9', core2: '#FFE3A3', seed: '#E23E68' },
+  { name: 'Citrus Mint', skin: '#19BFD1', light: '#5BE0EC', side: '#0D93A6', core: '#FFE14D', core2: '#FFD12E', seed: '#FFFFFF' },
+  { name: 'Taro Lime', skin: '#8E5BFF', light: '#B18CFF', side: '#6A3BD9', core: '#B6F45A', core2: '#8BE02E', seed: '#6A3BD9' },
+  { name: 'Choco Orange', skin: '#5A3628', light: '#7C4E3B', side: '#3D2117', core: '#FF9B1E', core2: '#FF7A00', seed: '#FFF3C4' },
+  { name: 'Ocean Berry', skin: '#3D6BFF', light: '#74A0FF', side: '#2448C7', core: '#FF7BC1', core2: '#FF4DA0', seed: '#FFF0F7' }
+];
+var ENDCARD_TIME = 10.0;
+var state = 'play'; // 'play' | 'endcard'
+var animTime = 0, playTime = 0, lastActionT = -10, adTimerActive = true, gamePaused = false;
+var previewModal = false;
+var ctaRect = { x: 0, y: 0, w: 240, h: 78 };
+var backRect = { x: 0, y: 0, w: 170, h: 56 };
+
+var flavorIdx = 0, slicesDone = 0, unlockGoal = 4, unlockedCount = 0;
+var introT = 1, knifeT = -1, blockShake = 0;
+var slices = [], particles = [], floats = [], ripples = [];
+var layoutInfo = {};
+
+function computeLayout() {
+  if (window.innerWidth !== W || window.innerHeight !== H) {
+    W = Math.max(1, window.innerWidth); H = Math.max(1, window.innerHeight);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  var portrait = H >= W;
+  var s = portrait ? Math.min(W * 0.54, 270) : Math.min(W * 0.30, 250, H * 0.42);
+  var cx = W * 0.5;
+  var baseY = portrait ? H * 0.64 : H * 0.74;
+  layoutInfo = { cx: cx, baseY: baseY, sw: s, sh: s * 0.86, boardY: baseY, boardW: s * 1.65 };
+  var bw = clamp(Math.min(W - 120, 300), 200, 320);
+  var bh = 78;
+  var by = clamp(H * 0.80, 0, H - 108) - bh * 0.5;
+  ctaRect = { x: Math.round((W - bw) * 0.5), y: Math.round(by), w: Math.round(bw), h: bh };
+  backRect = { x: Math.round((W - 170) * 0.5), y: Math.round(H * 0.5 + 30), w: 170, h: 52 };
+}
+
+function resize() {
+  W = Math.max(1, window.innerWidth);
+  H = Math.max(1, window.innerHeight);
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  computeLayout();
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', resize);
+
+function spawnParticles(x, y, f, n, power) {
+  for (var i = 0; i < n; i++) {
+    var a = -Math.PI * Math.random() * 0.9 - 0.05;
+    var sp = (120 + Math.random() * 320) * (power || 1);
+    particles.push({
+      x: x + (Math.random() - 0.5) * 60, y: y + (Math.random() - 0.5) * 16,
+      vx: Math.cos(a) * sp + (Math.random() - 0.5) * 160,
+      vy: Math.sin(a) * sp - 60,
+      rot: Math.random() * TAU, vr: (Math.random() - 0.5) * 14,
+      size: 5 + Math.random() * 9, color: Math.random() < 0.45 ? f.core : (Math.random() < 0.5 ? f.skin : f.light),
+      shape: i % 4, t: 0, life: 0.75 + Math.random() * 0.55
+    });
+  }
+}
+function spawnConfetti() {
+  var cols = ['#FF5C8A', '#FFD23F', '#19BFD1', '#8E5BFF', '#3ED598'];
+  for (var i = 0; i < 60; i++) {
+    particles.push({
+      x: W * 0.5 + (Math.random() - 0.5) * W * 0.6, y: H * 0.25,
+      vx: (Math.random() - 0.5) * 380, vy: -120 - Math.random() * 300,
+      rot: Math.random() * TAU, vr: (Math.random() - 0.5) * 12,
+      size: 6 + Math.random() * 6, color: cols[i % cols.length], shape: 3, t: 0, life: 1.8 + Math.random()
+    });
+  }
+}
+function addFloat(txt, x, y, color, size) {
+  floats.push({ txt: txt, x: x, y: y, color: color, size: size, t: 0, life: 0.95 });
+}
+
+function doSlice(isUser) {
+  if (state !== 'play' || previewModal) return;
+  if (knifeT >= 0 && knifeT < 0.45) return; // tiny debounce only
+  var f = FLAVORS[flavorIdx];
+  var L = layoutInfo;
+  knifeT = 0;
+  blockShake = 1;
+  lastActionT = playTime;
+  slicesDone++;
+  slices.push({
+    x: L.cx, y: L.baseY - L.sh * 0.35, vx: (Math.random() < 0.5 ? -1 : 1) * (150 + Math.random() * 120),
+    vy: -380 - Math.random() * 140, rot: 0, vr: (Math.random() - 0.5) * 9,
+    w: L.sw * 0.94, h: 34, f: f, t: 0
+  });
+  if (slices.length > 10) slices.shift();
+  spawnParticles(L.cx, L.baseY - L.sh * 0.2, f, 26, 1);
+  ripples.push({ x: L.cx, y: L.baseY - L.sh * 0.2, t: 0 });
+  addFloat('CRISP!', L.cx + (Math.random() - 0.5) * 40, L.baseY - L.sh * 0.85, '#FF3D77', 34);
+  addFloat('+' + 1, L.cx + L.sw * 0.45, L.baseY - L.sh * 0.55, '#1BA85C', 26);
+  crunchSound();
+  if (slicesDone % unlockGoal === 0) {
+    unlockedCount++;
+    addFloat('NEW COLOR!', L.cx, L.baseY - L.sh * 1.2, '#8E5BFF', 30);
+    spawnConfetti();
+    tone(523, 784, 0.16, 'triangle', 0.12, 0.08);
+    tone(784, 1046, 0.2, 'triangle', 0.12, 0.18);
+  }
+  flavorIdx = (flavorIdx + 1) % FLAVORS.length;
+  introT = 0; // next flavor block drops in
+}
+
+function showEndcard() {
+  if (state === 'endcard') return;
+  state = 'endcard';
+  computeLayout();
+  spawnConfetti();
+  if (typeof window.gameEnd === 'function') { try { window.gameEnd(); } catch (e) {} }
+  tone(523, 784, 0.18, 'triangle', 0.1, 0);
+  tone(784, 1046, 0.25, 'triangle', 0.1, 0.12);
+}
+
+function restartAd() {
+  state = 'play'; playTime = 0; lastActionT = -10; slicesDone = 0; unlockedCount = 0;
+  flavorIdx = 0; introT = 1; knifeT = -1; previewModal = false;
+  slices.length = 0; particles.length = 0; floats.length = 0;
+}
+
+// // --- AppLovin build: MRAID v2 lifecycle + mraid.open CTA ---
+// The ad host injects mraid; we never load the MRAID script ourselves.
+adTimerActive = false;
+var __mraidReadyDone = false;
+function __onMraidReady() {
+  if (__mraidReadyDone) return;
+  __mraidReadyDone = true;
+  adTimerActive = true;
+}
+(function initMraid() {
+  try {
+    if (typeof mraid !== 'undefined' && mraid) {
+      var st = (typeof mraid.getState === 'function') ? mraid.getState() : 'default';
+      // Per MRAID v2, while getState() !== 'default' (i.e. still 'loading'), wait for ready.
+      // Visual animation runs immediately; ad timer gating & CTA rules respect MRAID readiness.
+      if (st !== 'default' && typeof mraid.addEventListener === 'function') {
+        mraid.addEventListener('ready', __onMraidReady);
+        setTimeout(__onMraidReady, 2000); // safety net for non-standard host stubs
+        return;
+      }
+    }
+  } catch (e) {}
+  __onMraidReady();
+})();
+try {
+  if (typeof mraid !== 'undefined' && mraid && typeof mraid.addEventListener === 'function') {
+    mraid.addEventListener('viewabilityChange', function (v) {
+      gamePaused = !v;
+      if (gamePaused) muteAudio(); else resumeAudio();
+    });
+  }
+} catch (e) {}
+function triggerStore() {
+  try {
+    if (typeof mraid !== 'undefined' && mraid.open) { mraid.open(STORE_URL); }
+    else { previewModal = true; } // local preview without host mraid: never blind-redirect
+  } catch (e) { previewModal = true; }
+}
+
+function pointIn(r, x, y) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+function handleTap(x, y) {
+  if (previewModal) {
+    if (pointIn(backRect, x, y)) { previewModal = false; }
+    return;
+  }
+  if (state === 'endcard') {
+    // Slightly generous CTA hit area
+    var r = { x: ctaRect.x - 14, y: ctaRect.y - 14, w: ctaRect.w + 28, h: ctaRect.h + 28 };
+    if (pointIn(r, x, y)) {
+      tone(700, 1100, 0.1, 'sine', 0.1, 0);
+      triggerStore();
+    } else {
+      // Tapping background on Endcard gives a little sparkle, never store redirect
+      ripples.push({ x: x, y: y, t: 0 });
+    }
+    return;
+  }
+  adTimerActive = true;
+  doSlice(true);
+}
+
+if (window.PointerEvent) {
+  canvas.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    unlockAudio();
+    handleTap(e.clientX, e.clientY);
+  }, { passive: false });
+} else {
+  canvas.addEventListener('mousedown', function (e) { unlockAudio(); handleTap(e.clientX, e.clientY); });
+  canvas.addEventListener('touchstart', function (e) { e.preventDefault(); unlockAudio(); var t = e.changedTouches[0]; handleTap(t.clientX, t.clientY); }, { passive: false });
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'hidden') muteAudio(); else resumeAudio();
+});
+
+// ---------- Drawing helpers ----------
+function drawSoapCrossSection(x, y, w, h, r, f, depth) {
+  // Back thickness
+  rr(x + depth * 0.65, y - depth, w, h, r);
+  ctx.fillStyle = f.side; ctx.fill();
+  // Outer skin front
+  rr(x, y, w, h, r);
+  var g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, f.light); g.addColorStop(0.35, f.skin); g.addColorStop(1, f.side);
+  ctx.fillStyle = g; ctx.fill();
+  // Inner sandwich core
+  var inset = Math.max(5, Math.min(w, h) * 0.17);
+  rr(x + inset, y + inset, w - inset * 2, h - inset * 2, Math.max(3, r - inset * 0.5));
+  var cg = ctx.createLinearGradient(x, y + inset, x + w, y + h - inset);
+  cg.addColorStop(0, f.core); cg.addColorStop(1, f.core2);
+  ctx.fillStyle = cg; ctx.fill();
+  // Seeds / sparkles in core
+  ctx.save();
+  rr(x + inset, y + inset, w - inset * 2, h - inset * 2, 6); ctx.clip();
+  ctx.fillStyle = f.seed;
+  for (var i = 0; i < 12; i++) {
+    var sx = x + inset + ((i * 37 + 13) % 89) / 89 * (w - inset * 2);
+    var sy = y + inset + ((i * 53 + 7) % 83) / 83 * (h - inset * 2);
+    ell(sx, sy, 2.1, 3.1); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillRect(x + inset + 6, y + inset + 6, (w - inset * 2) * 0.32, 3);
+  ctx.restore();
+}
+
+function drawSoapBar(L) {
+  var f = FLAVORS[flavorIdx];
+  var p = clamp(introT, 0, 1);
+  var drop = (1 - easeOutCubic(p)) * -120 + (p < 1 ? Math.sin(p * Math.PI) * 8 : 0);
+  var sq = knifeT >= 0 && knifeT < 0.3 ? Math.sin(knifeT / 0.3 * Math.PI) * 0.06 : 0;
+  var sh = (L.sh + Math.sin(animTime * 2.2) * 2) * (1 - sq);
+  var sw = L.sw * (1 + sq * 0.7);
+  var x0 = L.cx - sw * 0.5, y0 = L.baseY - sh + drop;
+  var offX = sw * 0.16, offY = -sw * 0.12;
+
+  // Idle breathing halo after 1.2s without action
+  if (playTime - lastActionT > 1.2) {
+    var ph = ((playTime - lastActionT) % 1.6) / 1.6;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,92,138,' + (0.55 * (1 - ph)) + ')';
+    ctx.lineWidth = 5 * (1 - ph) + 1.5;
+    rr(x0 - 14 - ph * 24, y0 - 14 - ph * 14, sw + 28 + ph * 48, sh + 28 + ph * 24, 28); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,' + (0.7 + 0.2 * Math.sin(animTime * 4)) + ')';
+    ctx.lineWidth = 3.5;
+    rr(x0 - 9, y0 - 9, sw + 18, sh + 18, 24); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Contact shadow
+  ctx.fillStyle = 'rgba(130,75,40,0.16)'; ell(L.cx + offX * 0.5, L.baseY + 6, sw * 0.68, 15); ctx.fill();
+  ctx.fillStyle = 'rgba(130,75,40,0.14)'; ell(L.cx, L.baseY + 5, sw * 0.52, 10); ctx.fill();
+
+  // Right 3D side face
+  ctx.beginPath();
+  ctx.moveTo(x0 + sw - 8, y0 + 6);
+  ctx.lineTo(x0 + sw + offX, y0 + offY + 6);
+  ctx.lineTo(x0 + sw + offX, L.baseY + offY + drop);
+  ctx.lineTo(x0 + sw - 8, L.baseY);
+  ctx.closePath();
+  ctx.fillStyle = f.side; ctx.fill();
+  // Side core stripe
+  ctx.fillStyle = f.core;
+  ctx.fillRect(x0 + sw + offX * 0.35, y0 + sh * 0.44, offX * 0.5, sh * 0.18);
+
+  // Top cut face (3D parallelogram) with fresh sandwich cross-section
+  ctx.beginPath();
+  ctx.moveTo(x0 + 10, y0);
+  ctx.lineTo(x0 + 10 + offX, y0 + offY);
+  ctx.lineTo(x0 + sw - 10 + offX, y0 + offY);
+  ctx.lineTo(x0 + sw - 10, y0);
+  ctx.closePath();
+  ctx.fillStyle = f.core; ctx.fill();
+  ctx.save(); ctx.clip();
+  ctx.strokeStyle = f.skin; ctx.lineWidth = 9; ctx.stroke();
+  ctx.fillStyle = f.seed;
+  for (var i = 0; i < 9; i++) {
+    ell(x0 + 24 + i * (sw - 40) / 8, y0 + offY * 0.5 + ((i % 3) - 1) * 4, 2.2, 1.6); ctx.fill();
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x0 + 22, y0 - 3); ctx.lineTo(x0 + sw - 18, y0 - 5); ctx.stroke();
+
+  // Front body: outer skin + bold sandwich core band
+  ctx.save();
+  rr(x0, y0, sw, sh, 24); ctx.clip();
+  var bg = ctx.createLinearGradient(x0, y0, x0 + sw, y0 + sh);
+  bg.addColorStop(0, f.light); bg.addColorStop(0.55, f.skin); bg.addColorStop(1, f.side);
+  ctx.fillStyle = bg; ctx.fillRect(x0, y0, sw, sh);
+  // Color-block sandwich core layer
+  var bandY = y0 + sh * 0.52, bandH = sh * 0.22;
+  var cg = ctx.createLinearGradient(x0, bandY, x0, bandY + bandH);
+  cg.addColorStop(0, f.core); cg.addColorStop(1, f.core2);
+  ctx.fillStyle = cg; ctx.fillRect(x0, bandY, sw, bandH);
+  ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fillRect(x0, bandY, sw, 4);
+  ctx.fillStyle = f.seed;
+  for (var j = 0; j < 14; j++) { ell(x0 + ((j * 43 + 11) % 100) / 100 * sw, bandY + bandH * 0.5 + ((j % 2) ? -5 : 5), 2, 2.8); ctx.fill(); }
+  // Glossy highlight + embossed heart stamp
+  ctx.fillStyle = 'rgba(255,255,255,0.26)';
+  rr(x0 + 14, y0 + 12, sw * 0.14, sh - 24, 10); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 3;
+  var hx = L.cx - sw * 0.16, hy = y0 + sh * 0.26;
+  ctx.beginPath();
+  ctx.moveTo(hx, hy + 9);
+  ctx.bezierCurveTo(hx - 18, hy - 3, hx - 10, hy - 16, hx, hy - 8);
+  ctx.bezierCurveTo(hx + 10, hy - 16, hx + 18, hy - 3, hx, hy + 9);
+  ctx.stroke();
+  ctx.restore();
+  rr(x0, y0, sw, sh, 24); ctx.strokeStyle = 'rgba(110,50,50,0.16)'; ctx.lineWidth = 2; ctx.stroke();
+}
+
+function drawKnife() {
+  var L = layoutInfo;
+  var t = knifeT;
+  var x, y, ang = -0.32;
+  if (t < 0) {
+    // Resting knife angled across right base of board, gentle idle sway
+    x = Math.min(W - 128, L.cx + L.sw * 0.52); y = L.baseY - 12 + Math.sin(animTime * 2.5) * 2; ang = -0.52;
+  } else {
+    var k = clamp(t / 0.24, 0, 1);
+    x = lerp(L.cx + L.sw * 0.45, L.cx - L.sw * 0.22, easeOutCubic(k));
+    y = lerp(L.baseY - L.sh - 70, L.baseY - L.sh * 0.35, k);
+    ang = lerp(-0.08, -0.42, k);
+    if (t > 0.24) { x -= (t - 0.24) * 150; y -= (t - 0.24) * 110; }
+  }
+  ctx.save();
+  if (t >= 0 && t > 0.24) ctx.globalAlpha = clamp(1 - (t - 0.24) / 0.24, 0, 1);
+  ctx.translate(x, y); ctx.rotate(ang);
+  var bw = Math.min(L.sw * 0.95, 240);
+  // Blade
+  ctx.beginPath();
+  ctx.moveTo(-bw * 0.5, 0);
+  ctx.lineTo(bw * 0.42, -6);
+  ctx.lineTo(bw * 0.5, -34);
+  ctx.lineTo(-bw * 0.5, -44);
+  ctx.closePath();
+  var g = ctx.createLinearGradient(0, -44, 0, 0);
+  g.addColorStop(0, '#F8FCFF'); g.addColorStop(0.55, '#D5E2EE'); g.addColorStop(1, '#9EB3C6');
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = '#7B92A6'; ctx.lineWidth = 1.8; ctx.stroke();
+  // Handle
+  rr(bw * 0.4, -38, bw * 0.42, 26, 10); ctx.fillStyle = '#8B4A2B'; ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.3)'; rr(bw * 0.43, -34, bw * 0.34, 6, 3); ctx.fill();
+  ctx.fillStyle = '#E8D8C8';
+  ell(bw * 0.5, -25, 2.5, 2.5); ctx.fill(); ell(bw * 0.68, -25, 2.5, 2.5); ctx.fill();
+  ctx.restore();
+
+  if (t >= 0 && t < 0.22) {
+    var a = 1 - t / 0.22;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(L.cx - L.sw * 0.65, L.baseY - L.sh * 0.25 - t * 300);
+    ctx.lineTo(L.cx + L.sw * 0.55, L.baseY - L.sh * 0.65 - t * 300);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawParticles() {
+  for (var i = 0; i < particles.length; i++) {
+    var p = particles[i], k = p.t / p.life;
+    if (k >= 1) continue;
+    ctx.save();
+    ctx.globalAlpha = k < 0.7 ? 1 : (1 - k) / 0.3;
+    ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+    ctx.fillStyle = p.color; ctx.strokeStyle = p.color;
+    if (p.shape === 0) { rr(-p.size * 0.7, -p.size * 0.4, p.size * 1.4, p.size * 0.8, 2); ctx.fill(); }
+    else if (p.shape === 1) {
+      ctx.lineCap = 'round'; ctx.lineWidth = p.size * 0.45;
+      ctx.beginPath(); ctx.arc(0, 0, p.size * 0.55, 0.2, 4.4); ctx.stroke();
+    } else if (p.shape === 2) { star(0, 0, p.size * 0.9, p.color); }
+    else { ctx.scale(1, 0.3 + 0.7 * Math.abs(Math.sin(p.t * 14 + p.rot))); ctx.fillRect(-p.size * 0.6, -p.size * 0.4, p.size * 1.2, p.size * 0.8); }
+    ctx.restore();
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createRadialGradient(W * 0.5, H * 0.38, 10, W * 0.5, H * 0.5, Math.max(W, H) * 0.8);
+  g.addColorStop(0, '#FFF9F0'); g.addColorStop(0.6, '#FFEAD6'); g.addColorStop(1, '#FFD2B8');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // Soft pastel bubbles
+  for (var i = 0; i < 10; i++) {
+    var bx = (i * 97 + 40) % W, by = ((i * 151 + animTime * (10 + i)) % (H + 80)) - 40;
+    ctx.fillStyle = i % 2 ? 'rgba(255,150,180,0.10)' : 'rgba(255,255,255,0.32)';
+    ell(bx, by, 18 + (i % 4) * 11, 18 + (i % 4) * 11); ctx.fill();
+  }
+  // Countertop
+  var cy = layoutInfo.boardY + 14;
+  ctx.fillStyle = '#F3C69E'; ctx.fillRect(0, cy, W, H - cy);
+  ctx.fillStyle = '#FFDAB8'; ctx.fillRect(0, cy, W, 7);
+  // Bamboo cutting board
+  var bw = layoutInfo.boardW, bx = W * 0.5 - bw * 0.5, by = layoutInfo.boardY - 6;
+  rr(bx, by + 8, bw, 26, 12); ctx.fillStyle = '#C98B52'; ctx.fill();
+  rr(bx, by, bw, 26, 12);
+  var bg = ctx.createLinearGradient(0, by, 0, by + 26);
+  bg.addColorStop(0, '#F6D29E'); bg.addColorStop(1, '#E5B274');
+  ctx.fillStyle = bg; ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fillRect(bx + 20, by + 3, bw - 40, 3);
+}
+
+function drawHUD() {
+  // Centered logo title (well clear of top corners)
+  drawText(BRAND_NAME, W * 0.5, 52, fitSize(BRAND_NAME, W - 150, 28, 900), '#5E3324', 900, 'rgba(255,255,255,0.85)', 6);
+  var bw = Math.min(W - 96, 340), bx = (W - bw) * 0.5, by = 76;
+  rr(bx, by + 3, bw, 52, 26); ctx.fillStyle = 'rgba(140,80,50,0.10)'; ctx.fill();
+  rr(bx, by, bw, 52, 26); ctx.fillStyle = 'rgba(255,255,255,0.94)'; ctx.fill();
+  var rem = unlockGoal - (slicesDone % unlockGoal);
+  if (slicesDone > 0 && rem === unlockGoal) rem = 0;
+  var leftS = fitSize('Slice to Unlock', bw * 0.6, 12.5, 800);
+  drawText('Slice to Unlock', bx + 14, by + 15, leftS, '#6B3B2A', 800, null, 0, 'left');
+  var rightLabel = rem === 0 ? 'NEW!' : (rem + ' more');
+  var rightS = fitSize(rightLabel, bw * 0.28, 12, 900);
+  drawText(rightLabel, bx + bw - 14, by + 15, rightS, rem === 0 ? '#8E5BFF' : '#E84A72', 900, null, 0, 'right');
+  // Progress track (no text over track so contrast is always crisp)
+  var tx = bx + 16, tw = bw - 32, ty = by + 28, th = 13;
+  rr(tx, ty, tw, th, 7); ctx.fillStyle = '#F3E3D6'; ctx.fill();
+  var frac = (slicesDone % unlockGoal) / unlockGoal;
+  if (slicesDone > 0 && frac === 0) frac = 1;
+  if (frac > 0.01) {
+    ctx.save(); rr(tx, ty, Math.max(th, tw * frac), th, 7); ctx.clip();
+    var pg = ctx.createLinearGradient(tx, 0, tx + tw, 0);
+    pg.addColorStop(0, '#FF5C8A'); pg.addColorStop(1, '#FFB02E');
+    ctx.fillStyle = pg; ctx.fillRect(tx, ty, tw, th);
+    ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.fillRect(tx, ty, tw, 3.5);
+    ctx.restore();
+  }
+}
+
+function drawEndcard() {
+  var g = ctx.createRadialGradient(W * 0.5, H * 0.35, 20, W * 0.5, H * 0.5, Math.max(W, H) * 0.85);
+  g.addColorStop(0, '#FFFDF7'); g.addColorStop(0.55, '#FFEAD8'); g.addColorStop(1, '#FFC9D8');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (var i = 0; i < 14; i++) {
+    var a = animTime * 0.6 + i * TAU / 14;
+    star(W * 0.5 + Math.cos(a) * W * 0.42, H * 0.4 + Math.sin(a) * H * 0.3, 8 + 3 * Math.sin(animTime * 3 + i), 'rgba(255,180,90,0.35)');
+  }
+  // Brand pill
+  var pillW = clamp(BRAND_NAME.length * 12 + 44, 150, W - 140);
+  rr((W - pillW) * 0.5, 54, pillW, 40, 20); ctx.fillStyle = '#FF5C8A'; ctx.fill();
+  drawText(BRAND_NAME, W * 0.5, 75, 20, '#FFFFFF', 900);
+
+  // Headline
+  var title = 'Slice the Stress Away';
+  drawText(title, W * 0.5, H * 0.21, fitSize(title, W - 56, H < W ? 34 : 36, 900), '#4A2620', 900, '#FFFFFF', 7);
+
+  // Three hero soap slices standing side by side
+  var sc = clamp(Math.min(W * 0.24, H * 0.16), 68, 138);
+  var gap = sc * 1.12;
+  var cy = H < W ? H * 0.50 : H * 0.47;
+  for (var j = 0; j < 3; j++) {
+    var f = FLAVORS[j];
+    var sx = W * 0.5 + (j - 1) * gap;
+    var bob = Math.sin(animTime * 2.4 + j * 1.2) * 5;
+    ctx.save();
+    ctx.translate(sx, cy + bob); ctx.rotate((j - 1) * 0.13 - 0.05);
+    ctx.fillStyle = 'rgba(120,60,40,0.16)'; ell(4, sc * 0.62, sc * 0.55, 13); ctx.fill();
+    drawSoapCrossSection(-sc * 0.48, -sc * 0.58, sc * 0.96, sc * 1.12, 18, f, sc * 0.16);
+    // Gloss streak
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    rr(-sc * 0.34, -sc * 0.45, sc * 0.10, sc * 0.8, 5); ctx.fill();
+    ctx.restore();
+    star(sx + sc * 0.45, cy - sc * 0.68 + bob, 11 + 3 * Math.sin(animTime * 5 + j), '#FFD23F');
+  }
+
+  // Sub-caption
+  var sub = 'Oddly satisfying. Endlessly fresh.';
+  drawText(sub, W * 0.5, cy + sc * 0.92, fitSize(sub, W - 60, 16, 700), '#8B4E3B', 700);
+
+  // CTA Button
+  var r = ctaRect;
+  var pulse = 1 + 0.025 * Math.sin(animTime * 4.5);
+  ctx.save();
+  ctx.translate(r.x + r.w * 0.5, r.y + r.h * 0.5); ctx.scale(pulse, pulse); ctx.translate(-(r.x + r.w * 0.5), -(r.y + r.h * 0.5));
+  rr(r.x, r.y + 8, r.w, r.h, 39); ctx.fillStyle = '#0E8A34'; ctx.fill();
+  rr(r.x, r.y, r.w, r.h, 39);
+  var bg = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+  bg.addColorStop(0, '#48E26E'); bg.addColorStop(1, '#18B545');
+  ctx.fillStyle = bg; ctx.fill();
+  ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 4; ctx.stroke();
+  ctx.save(); rr(r.x + 6, r.y + 5, r.w - 12, r.h * 0.4, 20); ctx.clip();
+  ctx.fillStyle = 'rgba(255,255,255,0.28)'; ctx.fillRect(r.x, r.y, r.w, r.h * 0.35); ctx.restore();
+  // Shine sweep
+  var sh = (animTime % 2.6) / 2.6;
+  if (sh < 0.45) {
+    var sx2 = r.x - 60 + (sh / 0.45) * (r.w + 120);
+    ctx.save(); rr(r.x, r.y, r.w, r.h, 39); ctx.clip();
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath(); ctx.moveTo(sx2, r.y - 10); ctx.lineTo(sx2 + 28, r.y - 10); ctx.lineTo(sx2 - 12, r.y + r.h + 10); ctx.lineTo(sx2 - 40, r.y + r.h + 10); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  drawText('Play Now', r.x + r.w * 0.5 - 8, r.y + r.h * 0.5 + 1, 30, '#FFFFFF', 900, 'rgba(10,90,30,0.25)', 4);
+  // Arrow icon
+  var ax = r.x + r.w - 42, ay = r.y + r.h * 0.5;
+  ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(ax - 7, ay - 8); ctx.lineTo(ax + 2, ay); ctx.lineTo(ax - 7, ay + 8); ctx.stroke();
+  ctx.restore();
+}
+
+function drawPreviewModal() {
+  if (!previewModal) return;
+  ctx.fillStyle = 'rgba(25,18,32,0.55)'; ctx.fillRect(0, 0, W, H);
+  var cw = Math.min(W - 64, 340), ch = 240, cx = (W - cw) * 0.5, cy = H * 0.5 - ch * 0.5 - 20;
+  rr(cx, cy + 8, cw, ch, 28); ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.fill();
+  rr(cx, cy, cw, ch, 28); ctx.fillStyle = '#FFFFFF'; ctx.fill();
+  ell(W * 0.5, cy + 54, 26, 26); ctx.fillStyle = '#22C55E'; ctx.fill();
+  ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(W * 0.5 - 11, cy + 54); ctx.lineTo(W * 0.5 - 3, cy + 62); ctx.lineTo(W * 0.5 + 12, cy + 45); ctx.stroke();
+  drawText('CTA Triggered', W * 0.5, cy + 106, 23, '#1F2937', 900);
+  drawText('Store Redirect Simulated', W * 0.5, cy + 136, 15, '#6B7280', 700);
+  drawText('in Preview', W * 0.5, cy + 157, 15, '#6B7280', 700);
+  // Back button (positioned inside lower part of card)
+  var bw = 170, bh = 52, bx = (W - bw) * 0.5, by = cy + ch - bh - 18;
+  backRect = { x: bx, y: by, w: bw, h: bh };
+  rr(bx, by, bw, bh, 26); ctx.fillStyle = '#FF5C8A'; ctx.fill();
+  drawText('Back', W * 0.5, by + bh * 0.5 + 1, 21, '#FFFFFF', 900);
+}
+
+function render() {
+  if (state === 'endcard') {
+    drawEndcard();
+    drawPreviewModal();
+    return;
+  }
+  drawBackground();
+  var L = layoutInfo;
+  ctx.save();
+  if (blockShake > 0) ctx.translate((Math.random() - 0.5) * blockShake * 6, 0);
+  drawSoapBar(L);
+  ctx.restore();
+  for (var i = 0; i < slices.length; i++) {
+    var s = slices[i];
+    ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.rot);
+    drawSoapCrossSection(-s.w * 0.5, -s.h * 0.5, s.w, s.h, 9, s.f, 10);
+    ctx.restore();
+  }
+  drawKnife();
+  drawParticles();
+  for (var j = 0; j < ripples.length; j++) {
+    var rp = ripples[j], k = rp.t / 0.45;
+    ctx.strokeStyle = 'rgba(255,92,138,' + (0.7 * (1 - k)) + ')'; ctx.lineWidth = 4 * (1 - k) + 1;
+    ell(rp.x, rp.y, 12 + k * 55, 12 + k * 55); ctx.stroke();
+  }
+  for (var m = 0; m < floats.length; m++) {
+    var fl = floats[m], k2 = fl.t / fl.life;
+    ctx.save(); ctx.globalAlpha = k2 < 0.65 ? 1 : (1 - k2) / 0.35;
+    drawText(fl.txt, fl.x, fl.y - k2 * 60, fl.size, fl.color, 900, '#FFFFFF', 7);
+    ctx.restore();
+  }
+  drawHUD();
+  drawPreviewModal();
+}
+
+var lastNow = performance.now();
+var autoSliceAt = [0.8, 2.4, 4.2, 6.0, 7.8];
+function loop(now) {
+  var dt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000));
+  lastNow = now;
+  animTime += dt;
+  if (adTimerActive && !gamePaused && !previewModal) playTime += dt;
+  introT = Math.min(1, introT + dt * 3.2);
+  blockShake = Math.max(0, blockShake - dt * 6);
+  if (knifeT >= 0) { knifeT += dt; if (knifeT > 0.75) knifeT = -1; }
+
+  if (state === 'play' && !previewModal && autoSliceAt.length && playTime >= autoSliceAt[0]) {
+    autoSliceAt.shift();
+    if (playTime - lastActionT > 0.9) doSlice(false);
+  }
+  if (state === 'play' && playTime >= ENDCARD_TIME && !previewModal) showEndcard();
+
+  for (var i = particles.length - 1; i >= 0; i--) {
+    var p = particles[i]; p.t += dt;
+    if (p.t >= p.life) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 900 * dt; p.rot += p.vr * dt;
+  }
+  for (var s = slices.length - 1; s >= 0; s--) {
+    var sl = slices[s]; sl.t += dt;
+    sl.x += sl.vx * dt; sl.y += sl.vy * dt; sl.vy += 1150 * dt; sl.rot += sl.vr * dt;
+    if (sl.t > 1.8) slices.splice(s, 1);
+  }
+  for (var r = ripples.length - 1; r >= 0; r--) { ripples[r].t += dt; if (ripples[r].t > 0.5) ripples.splice(r, 1); }
+  for (var f = floats.length - 1; f >= 0; f--) { floats[f].t += dt; if (floats[f].t > floats[f].life) floats.splice(f, 1); }
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+// QA / portfolio introspection hook (read-only)
+window.__getAdLayout = function () {
+  computeLayout();
+  return {
+    w: W, h: H, state: state, playTime: playTime, cta: ctaRect,
+    back: backRect, modalOpen: previewModal,
+    audio: actx ? actx.state : 'none', network: AD_NETWORK
+  };
+};
+window.__restartAd = restartAd;
+
+resize();
+// Optional ?autoplay=1 for portfolio quick previews: simulated taps, still silent until real gesture
+if (/[?&]autoplay=1/.test(location.search)) {
+  setTimeout(function () { handleTap(W * 0.5, layoutInfo.baseY - layoutInfo.sh * 0.3); }, 600);
+  setTimeout(function () { handleTap(W * 0.5, layoutInfo.baseY - layoutInfo.sh * 0.3); }, 1350);
+  setTimeout(function () { handleTap(W * 0.5, layoutInfo.baseY - layoutInfo.sh * 0.3); }, 2100);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
