@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Mochi Pop</title>
+<link rel="icon" href="data:,">
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#FFE6EE;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+canvas{display:block;width:100vw;height:100vh;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+'use strict';
+// === CLIENT CUSTOMIZATION CONSTANTS (edit these two, then run: node build.mjs) ===
+var STORE_URL = "https://example.com/store";
+var BRAND_NAME = "Mochi Pop";
+// ================================================================================
+
+var AD_NETWORK = "preview";
+var canvas = document.getElementById('c');
+var ctx = canvas.getContext('2d');
+var W = 390, H = 844, dpr = 1;
+var TAU = Math.PI * 2;
+
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function easeOutBack(t) { var c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+function rr(x, y, w, h, r) {
+  r = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function ell(x, y, rx, ry) { ctx.beginPath(); ctx.ellipse(x, y, Math.max(0.1, rx), Math.max(0.1, ry), 0, 0, TAU); }
+function font(w, s) { return w + ' ' + Math.round(s) + 'px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif'; }
+function fitSize(txt, maxW, base, weight) {
+  var s = base; ctx.font = font(weight || 900, s);
+  while (ctx.measureText(txt).width > maxW && s > 12) { s -= 1; ctx.font = font(weight || 900, s); }
+  return s;
+}
+function drawText(txt, x, y, size, color, weight, strokeC, strokeW) {
+  ctx.save(); ctx.font = font(weight || 800, size); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  if (strokeC) { ctx.lineJoin = 'round'; ctx.lineWidth = strokeW || size * 0.18; ctx.strokeStyle = strokeC; ctx.strokeText(txt, x, y); }
+  ctx.fillStyle = color; ctx.fillText(txt, x, y); ctx.restore();
+}
+function star(x, y, r, color) {
+  ctx.save(); ctx.fillStyle = color; ctx.beginPath();
+  for (var i = 0; i < 10; i++) {
+    var a = i * Math.PI / 5 - Math.PI / 2, rad = (i % 2 === 0) ? r : r * 0.45;
+    if (i === 0) ctx.moveTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+    else ctx.lineTo(x + Math.cos(a) * rad, y + Math.sin(a) * rad);
+  }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+
+// ---------- Audio (procedural WebAudio, unlocked strictly on first real gesture) ----------
+var actx = null, audioUnlocked = false, muted = false;
+function unlockAudio() {
+  if (muted) return;
+  try {
+    if (!actx) { var AC = window.AudioContext || window.webkitAudioContext; if (!AC) return; actx = new AC(); }
+    if (actx.state === 'suspended') actx.resume();
+    audioUnlocked = true;
+  } catch (e) {}
+}
+function muteAudio() { try { if (actx && actx.state === 'running') actx.suspend(); } catch (e) {} }
+function resumeAudio() { if (audioUnlocked && !muted) { try { if (actx && actx.state === 'suspended') actx.resume(); } catch (e) {} } }
+function tone(f0, f1, dur, type, vol, delay) {
+  if (!actx || actx.state !== 'running' || !audioUnlocked || muted) return;
+  try {
+    var t = actx.currentTime + (delay || 0), o = actx.createOscillator(), g = actx.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) {}
+}
+function popSound(golden) {
+  tone(320, 880, 0.11, 'sine', 0.2, 0);
+  tone(180, 90, 0.09, 'triangle', 0.16, 0);
+  if (golden) { tone(880, 1320, 0.16, 'triangle', 0.12, 0.1); tone(1320, 1760, 0.25, 'sine', 0.12, 0.2); }
+}
+
+// ---------- Game data & state ----------
+var FLAVORS = [
+  { name: 'Strawberry', fill: '#FF3D77', fill2: '#FF85A8' },
+  { name: 'Matcha', fill: '#43B84E', fill2: '#9BE564' },
+  { name: 'Taro', fill: '#8B52FF', fill2: '#C4A4FF' },
+  { name: 'Mango', fill: '#FFA500', fill2: '#FFE066' },
+  { name: 'Soda', fill: '#1BA8FF', fill2: '#7AD8FF' },
+  { name: 'Golden Secret', fill: '#FFB800', fill2: '#FFF099', golden: true }
+];
+var ENDCARD_TIME = 11.5;
+var state = 'play';
+var animTime = 0, playTime = 0, adTimerActive = true, gamePaused = false, previewModal = false;
+var lastActionT = -5, popCount = 0, goldenSpawned = false;
+var collected = [false, false, false, false, false, false];
+var mochis = [], particles = [], floats = [], splats = [], ripples = [];
+var ctaRect = { x: 0, y: 0, w: 280, h: 78 }, backRect = { x: 0, y: 0, w: 170, h: 52 };
+var L = {};
+
+function computeLayout() {
+  if (window.innerWidth !== W || window.innerHeight !== H) {
+    W = Math.max(1, window.innerWidth); H = Math.max(1, window.innerHeight);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  var portrait = H >= W;
+  var r = portrait ? clamp(Math.min(W * 0.185, H * 0.095), 42, 72) : clamp(H * 0.115, 40, 68);
+  var cx = W * 0.5, py = portrait ? H * 0.58 : H * 0.62;
+  L = {
+    cx: cx, py: py, r: r, portrait: portrait,
+    plateRx: portrait ? Math.min(W * 0.45, 220) : Math.min(W * 0.32, 360),
+    plateRy: r * 1.48
+  };
+  var slots = portrait ? [
+    [-0.46, -0.85], [0.46, -0.85], [-0.50, 0.78], [0.50, 0.78]
+  ] : [
+    [-1.65, 0], [-0.55, 0], [0.55, 0], [1.65, 0]
+  ];
+  var sx = portrait ? L.plateRx : r * 1.9, sy = portrait ? r : 0;
+  for (var i = 0; i < mochis.length; i++) {
+    if (mochis[i].isGolden) {
+      mochis[i].bx = L.cx; mochis[i].by = L.py - L.r * 0.1; mochis[i].r = L.r * 1.06;
+      continue;
+    }
+    var idx = ((mochis[i].slot % 4) + 4) % 4;
+    mochis[i].bx = L.cx + slots[idx][0] * sx;
+    mochis[i].by = L.py + slots[idx][1] * sy;
+    mochis[i].r = r;
+  }
+  var bw = clamp(Math.min(W - 120, 300), 200, 320), bh = 78;
+  var by = clamp(H * 0.80, 0, H - 108) - bh * 0.5;
+  ctaRect = { x: Math.round((W - bw) * 0.5), y: Math.round(by), w: Math.round(bw), h: bh };
+  backRect = { x: Math.round((W - 170) * 0.5), y: Math.round(H * 0.5 + 30), w: 170, h: 52 };
+}
+function initMochis() {
+  mochis = [];
+  var flavors = [0, 1, 2, 3];
+  for (var i = 0; i < 4; i++) {
+    mochis.push({ slot: i, flavor: flavors[i], bx: 0, by: 0, r: 50, pressT: -1, spawnT: 1, ph: i * 1.7, isGolden: false });
+  }
+}
+function resize() {
+  W = Math.max(1, window.innerWidth); H = Math.max(1, window.innerHeight);
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!mochis.length) initMochis();
+  computeLayout();
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', resize);
+
+function burst(x, y, fl, n) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * TAU, sp = 110 + Math.random() * 300;
+    particles.push({
+      x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 140,
+      r: 4 + Math.random() * 6, color: i % 2 ? fl.fill : fl.fill2,
+      t: 0, life: 0.65 + Math.random() * 0.5, kind: i % 3 === 0 ? 'star' : 'drop'
+    });
+  }
+}
+function spawnConfetti(x, y) {
+  var cols = ['#FFD700', '#FF5C8A', '#38BDF8', '#4ADE80', '#A855F7', '#FFB800'];
+  for (var i = 0; i < 55; i++) {
+    particles.push({
+      x: x, y: y, vx: (Math.random() - 0.5) * 480, vy: -180 - Math.random() * 360,
+      r: 5 + Math.random() * 6, color: cols[i % cols.length], t: 0, life: 1.4 + Math.random() * 0.7, kind: 'confetti', rot: Math.random() * TAU
+    });
+  }
+}
+function makeSplat(x, y, r, fl) {
+  var pts = [];
+  for (var i = 0; i < 12; i++) pts.push(0.7 + Math.random() * 0.55);
+  splats.push({ x: x, y: y, r: r, fl: fl, pts: pts, t: 0, life: 1.7 });
+}
+
+function popMochi(m, isAuto) {
+  if (state !== 'play' || previewModal || !m) return;
+  lastActionT = playTime;
+  m.pressT = 0;
+  popCount++;
+  var fl = FLAVORS[m.flavor];
+  collected[m.flavor] = true;
+  var pos = mochiPos(m);
+  burst(pos.x, pos.y, fl, m.isGolden ? 36 : 22);
+  makeSplat(m.bx, m.by + m.r * 0.55, m.r * 0.85, fl);
+  ripples.push({ x: pos.x, y: pos.y, t: 0 });
+  floats.push({ txt: m.isGolden ? 'GOLDEN!' : 'POP!', x: pos.x, y: pos.y - m.r * 0.8, t: 0, life: 0.9, size: m.isGolden ? 34 : 30, color: m.isGolden ? '#FFAA00' : fl.fill });
+  popSound(!!m.isGolden);
+
+  // Cycle a fresh flavor on this mochi after rebound (respawn handled in loop)
+  m.nextFlavor = (popCount + m.slot) % 5;
+  m.respawnAt = 0.62;
+
+  if (popCount === 5 && !goldenSpawned) {
+    goldenSpawned = true;
+    collected[5] = true;
+    var gx = L.cx, gy = L.py - m.r * 0.55;
+    var gm = { slot: -1, flavor: 5, bx: gx, by: gy, r: L.r * 1.12, pressT: -1, spawnT: 0, ph: 0.5, isGolden: true, baseScale: 1 };
+    mochis.push(gm);
+    computeLayout();
+    gm.bx = L.cx; gm.by = L.py - L.r * 0.1;
+    burst(gm.bx, gm.by, FLAVORS[5], 40);
+    spawnConfetti(gm.bx, gm.by);
+    makeSplat(gm.bx, gm.by + gm.r * 0.5, gm.r, FLAVORS[5]);
+    floats.push({ txt: 'SECRET CROWN!', x: gm.bx, y: gm.by - gm.r * 1.4, t: 0, life: 1.3, size: 28, color: '#FFB800' });
+  }
+}
+
+function showEndcard() {
+  if (state === 'endcard') return;
+  state = 'endcard'; computeLayout();
+  spawnConfetti(W * 0.3, H * 0.3); spawnConfetti(W * 0.7, H * 0.3);
+  if (typeof window.gameEnd === 'function') { try { window.gameEnd(); } catch (e) {} }
+}
+function restartAd() {
+  state = 'play'; playTime = 0; lastActionT = -5; popCount = 0; goldenSpawned = false; autoPopTimes = [1.0, 2.5];
+  collected = [false, false, false, false, false, false];
+  previewModal = false; particles.length = 0; floats.length = 0; splats.length = 0;
+  initMochis(); computeLayout();
+}
+
+// // --- Portfolio preview build: simulated CTA modal, zero external redirect ---
+function triggerStore() {
+  previewModal = true;
+}
+
+function pointIn(r, x, y) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+function mochiPos(m) {
+  var bounce = Math.abs(Math.sin(animTime * 3.4 + m.ph)) * m.r * 0.22;
+  return { x: m.bx, y: m.by - bounce };
+}
+function handleTap(x, y) {
+  if (previewModal) { if (pointIn(backRect, x, y)) previewModal = false; return; }
+  if (state === 'endcard') {
+    var r = { x: ctaRect.x - 14, y: ctaRect.y - 14, w: ctaRect.w + 28, h: ctaRect.h + 28 };
+    if (pointIn(r, x, y)) { tone(700, 1100, 0.1, 'sine', 0.1, 0); triggerStore(); }
+    return;
+  }
+  adTimerActive = true;
+  // Pick closest tappable mochi (tap anywhere always gets satisfying feedback)
+  var best = null, bd = 1e9;
+  for (var i = 0; i < mochis.length; i++) {
+    var m = mochis[i];
+    if (m.pressT >= 0 && m.pressT < m.respawnAt) continue;
+    var p = mochiPos(m), d = Math.hypot(x - p.x, y - p.y);
+    // Slight bonus for golden
+    if (m.isGolden) d *= 0.75;
+    if (d < bd) { bd = d; best = m; }
+  }
+  if (best) popMochi(best, false);
+}
+if (window.PointerEvent) {
+  canvas.addEventListener('pointerdown', function (e) {
+    e.preventDefault(); unlockAudio(); handleTap(e.clientX, e.clientY);
+  }, { passive: false });
+} else {
+  canvas.addEventListener('mousedown', function (e) { unlockAudio(); handleTap(e.clientX, e.clientY); });
+  canvas.addEventListener('touchstart', function (e) { e.preventDefault(); unlockAudio(); var t = e.changedTouches[0]; handleTap(t.clientX, t.clientY); }, { passive: false });
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'hidden') muteAudio(); else resumeAudio();
+});
+
+// ---------- Drawing ----------
+function drawCrown(x, y, s) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.6, s * 0.3); ctx.lineTo(-s * 0.72, -s * 0.45); ctx.lineTo(-s * 0.3, -s * 0.1);
+  ctx.lineTo(0, -s * 0.62); ctx.lineTo(s * 0.3, -s * 0.1); ctx.lineTo(s * 0.72, -s * 0.45);
+  ctx.lineTo(s * 0.6, s * 0.3); ctx.closePath();
+  var g = ctx.createLinearGradient(0, -s * 0.6, 0, s * 0.3);
+  g.addColorStop(0, '#FFF3A8'); g.addColorStop(0.5, '#FFD23F'); g.addColorStop(1, '#F59E0B');
+  ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = '#B45309'; ctx.lineWidth = 2; ctx.stroke();
+  ell(-s * 0.72, -s * 0.48, s * 0.1, s * 0.1); ctx.fillStyle = '#FFD23F'; ctx.fill();
+  ell(0, -s * 0.65, s * 0.11, s * 0.11); ctx.fill();
+  ell(s * 0.72, -s * 0.48, s * 0.1, s * 0.1); ctx.fill();
+  ell(0, s * 0.08, s * 0.1, s * 0.1); ctx.fillStyle = '#FF3D77'; ctx.fill();
+  ctx.restore();
+}
+
+function drawMochi(x, y, r, sx, sy, expr, isGolden, blink, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha == null ? 1 : alpha;
+  // Soft shadow on plate
+  ctx.fillStyle = 'rgba(170,70,90,0.18)';
+  ell(x, y + r * 0.92 * sy, r * 0.95 * sx, r * 0.26); ctx.fill();
+
+  ctx.translate(x, y + r * (1 - sy) * 0.6);
+  ctx.scale(sx, sy);
+
+  if (isGolden) {
+    var br = 0.5 + 0.5 * Math.sin(animTime * 4.5);
+    var gg = ctx.createRadialGradient(0, 0, r * 0.8, 0, 0, r * 1.55);
+    gg.addColorStop(0, 'rgba(255,210,50,' + (0.55 + 0.25 * br) + ')'); gg.addColorStop(1, 'rgba(255,210,50,0)');
+    ctx.fillStyle = gg; ell(0, 0, r * 1.55, r * 1.55); ctx.fill();
+  }
+
+  var g = ctx.createRadialGradient(-r * 0.34, -r * 0.40, r * 0.06, 0, 0, r * 1.06);
+  if (isGolden) {
+    g.addColorStop(0, '#FFFBE0'); g.addColorStop(0.4, '#FFE066'); g.addColorStop(0.82, '#FFB703'); g.addColorStop(1, '#E08900');
+  } else {
+    g.addColorStop(0, '#FFFFFF'); g.addColorStop(0.46, '#FFF9F4'); g.addColorStop(0.82, '#FAE4D9'); g.addColorStop(1, '#EBC6B6');
+  }
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fillStyle = g; ctx.fill();
+  ctx.lineWidth = Math.max(1.5, r * 0.035); ctx.strokeStyle = isGolden ? 'rgba(190,120,10,0.4)' : 'rgba(214,150,134,0.45)'; ctx.stroke();
+
+  // Gloss highlights
+  ctx.save(); ctx.rotate(-0.5);
+  ell(-r * 0.05, -r * 0.60, r * 0.30, r * 0.13); ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.fill();
+  ctx.restore();
+  ell(-r * 0.60, -r * 0.16, r * 0.065, r * 0.065); ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fill();
+
+  // Rosy cheeks
+  ctx.fillStyle = 'rgba(255,125,150,0.48)';
+  ell(-r * 0.46, r * 0.14, r * 0.15, r * 0.095); ctx.fill();
+  ell(r * 0.46, r * 0.14, r * 0.15, r * 0.095); ctx.fill();
+
+  // Eyes & mouth
+  ctx.strokeStyle = '#4A2C2A'; ctx.fillStyle = '#4A2C2A'; ctx.lineCap = 'round'; ctx.lineWidth = r * 0.07;
+  if (expr === 'squish') {
+    for (var s = -1; s <= 1; s += 2) {
+      var ex = s * r * 0.30, ey = -r * 0.06;
+      ctx.beginPath(); ctx.moveTo(ex - s * r * 0.1, ey - r * 0.09); ctx.lineTo(ex + s * r * 0.08, ey); ctx.lineTo(ex - s * r * 0.1, ey + r * 0.09); ctx.stroke();
+    }
+    ctx.beginPath(); ell(0, r * 0.22, r * 0.12, r * 0.15); ctx.fillStyle = '#E84A6F'; ctx.fill();
+  } else {
+    if (blink) {
+      for (var b = -1; b <= 1; b += 2) { ctx.beginPath(); ctx.moveTo(b * r * 0.3 - r * 0.08, -r * 0.04); ctx.quadraticCurveTo(b * r * 0.3, r * 0.02, b * r * 0.3 + r * 0.08, -r * 0.04); ctx.stroke(); }
+    } else {
+      ell(-r * 0.30, -r * 0.06, r * 0.082, r * 0.105); ctx.fill();
+      ell(r * 0.30, -r * 0.06, r * 0.082, r * 0.105); ctx.fill();
+      ell(-r * 0.32, -r * 0.10, r * 0.03, r * 0.035); ctx.fillStyle = '#FFF'; ctx.fill();
+      ell(r * 0.28, -r * 0.10, r * 0.03, r * 0.035); ctx.fill();
+    }
+    ctx.strokeStyle = '#4A2C2A'; ctx.lineWidth = r * 0.06;
+    ctx.beginPath(); ctx.arc(0, r * 0.08, r * 0.11, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  }
+
+  if (isGolden) drawCrown(0, -r * 1.06, r * 0.48);
+  ctx.restore();
+}
+
+function drawPlate() {
+  var x = L.cx, y = L.py + L.r * 1.15, rx = L.plateRx, ry = L.plateRy;
+  ctx.save();
+  ell(x, y + 14, rx, ry); ctx.fillStyle = 'rgba(186,88,96,0.22)'; ctx.fill();
+  var g1 = ctx.createLinearGradient(x, y - ry, x, y + ry);
+  g1.addColorStop(0, '#FFFFFF'); g1.addColorStop(0.5, '#FFF6EF'); g1.addColorStop(1, '#FFD7CB');
+  ell(x, y + 8, rx, ry); ctx.fillStyle = g1; ctx.fill();
+  ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,255,255,0.95)'; ctx.stroke();
+  var g2 = ctx.createLinearGradient(x, y - ry * 0.6, x, y + ry * 0.8);
+  g2.addColorStop(0, '#FFE0D4'); g2.addColorStop(1, '#FFFAF5');
+  ell(x, y + 10, rx - 24, ry - 18); ctx.fillStyle = g2; ctx.fill();
+  for (var i = 0; i < 20; i++) {
+    var a = i / 20 * TAU;
+    ell(x + Math.cos(a) * (rx - 12), y + 8 + Math.sin(a) * (ry - 8), 3.5, 2.6);
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.95)' : 'rgba(255,130,160,0.5)'; ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawSplat(sp) {
+  var k = sp.t / sp.life;
+  if (k >= 1) return;
+  var alpha = k < 0.7 ? 0.9 : 0.9 * (1 - k) / 0.3;
+  var scale = 0.6 + 0.4 * Math.min(1, sp.t / 0.12);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(sp.x, sp.y); ctx.scale(scale, scale * 0.55);
+  ctx.fillStyle = sp.fl.fill;
+  ctx.beginPath();
+  for (var i = 0; i < sp.pts.length; i++) {
+    var a = i / sp.pts.length * TAU, r = sp.r * sp.pts[i];
+    var px = Math.cos(a) * r, py = Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (var i = 0; i < particles.length; i++) {
+    var p = particles[i], k = p.t / p.life;
+    if (k >= 1) continue;
+    ctx.save(); ctx.globalAlpha = k < 0.7 ? 1 : (1 - k) / 0.3;
+    ctx.translate(p.x, p.y);
+    if (p.kind === 'star') star(0, 0, p.r * 1.3, p.color);
+    else if (p.kind === 'confetti') { ctx.rotate(p.rot + p.t * 8); ctx.fillStyle = p.color; ctx.fillRect(-p.r * 0.6, -p.r * 0.4, p.r * 1.2, p.r * 0.8); }
+    else { ell(0, 0, p.r, p.r * 0.88); ctx.fillStyle = p.color; ctx.fill(); }
+    ctx.restore();
+  }
+}
+
+function drawFlavorDex(cx, y, small) {
+  var r = small ? 13 : 15, gap = small ? 36 : 42;
+  var totalW = gap * 5 + r * 2 + 34;
+  var bx = cx - totalW * 0.5;
+  rr(bx, y - r - 10, totalW, r * 2 + 20, r + 10); ctx.fillStyle = 'rgba(255,255,255,0.88)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,150,175,0.45)'; ctx.lineWidth = 2; ctx.stroke();
+  for (var i = 0; i < 6; i++) {
+    var x = cx - (gap * 5) * 0.5 + i * gap;
+    if (collected[i]) {
+      ell(x, y, r, r); ctx.fillStyle = FLAVORS[i].fill; ctx.fill();
+      ell(x - r * 0.3, y - r * 0.35, r * 0.3, r * 0.22); ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.fill();
+      ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 2.5; ell(x, y, r, r); ctx.stroke();
+    } else {
+      ell(x, y, r * 0.88, r * 0.88); ctx.fillStyle = i === 5 ? '#FFF1C2' : '#F2E3E6'; ctx.fill();
+      ctx.strokeStyle = i === 5 ? '#F5B700' : '#E2CBD2'; ctx.lineWidth = 2; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+}
+
+function drawBackground() {
+  var g = ctx.createRadialGradient(W * 0.5, H * 0.36, 20, W * 0.5, H * 0.5, Math.max(W, H) * 0.85);
+  g.addColorStop(0, '#FFFAF5'); g.addColorStop(0.6, '#FFE6EE'); g.addColorStop(1, '#FFC7DA');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (var i = 0; i < 12; i++) {
+    var bx = (i * 83 + 35) % W, by = ((i * 131 + animTime * (10 + i * 0.6)) % (H + 80)) - 40;
+    ctx.fillStyle = i % 2 ? 'rgba(255,150,180,0.12)' : 'rgba(255,255,255,0.45)';
+    ell(bx, by, 14 + (i % 4) * 8, 14 + (i % 4) * 8); ctx.fill();
+  }
+  // Soft table surface
+  var ty = L.py + L.r * 2.5;
+  ctx.fillStyle = 'rgba(255,214,224,0.65)'; ctx.fillRect(0, ty, W, H - ty);
+}
+
+function drawPlay() {
+  drawBackground();
+  drawPlate();
+
+  for (var s = 0; s < splats.length; s++) drawSplat(splats[s]);
+
+  // Idle hint halo on first mochi after 1.2s idle
+  if (playTime - lastActionT > 1.2) {
+    var hm = mochis[0], hp = mochiPos(hm), ph = (playTime % 1.5) / 1.5;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,92,124,' + (0.65 * (1 - ph)) + ')'; ctx.lineWidth = 6 * (1 - ph) + 1.5;
+    ell(hp.x, hp.y, hm.r + 8 + ph * 38, hm.r + 8 + ph * 38); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 4;
+    ell(hp.x, hp.y, hm.r + 10, hm.r + 10); ctx.stroke();
+    ctx.restore();
+  }
+
+  // Draw back row first, golden last (on top)
+  var order = mochis.slice().sort(function (a, b) { return (a.isGolden ? 1 : a.by) - (b.isGolden ? 1 : b.by); });
+  for (var i = 0; i < order.length; i++) {
+    var m = order[i], sx = 1, sy = 1, expr = 'smile', alpha = 1, dy = 0;
+    if (m.spawnT < 1) {
+      var sc = Math.max(0.01, easeOutBack(m.spawnT));
+      sx *= sc; sy *= sc; alpha = clamp(m.spawnT * 3, 0, 1);
+    }
+    if (m.pressT >= 0) {
+      var pt = m.pressT;
+      if (pt < 0.12) { var q = pt / 0.12; sx *= 1 + 0.34 * q; sy *= 1 - 0.38 * q; }
+      else if (pt < m.respawnAt) {
+        var q2 = (pt - 0.12) / Math.max(0.1, m.respawnAt - 0.12);
+        var damp = Math.exp(-3.2 * q2) * Math.cos(q2 * Math.PI * 2.2);
+        sx *= 1 + 0.34 * damp; sy *= 1 - 0.38 * damp;
+      }
+      if (pt < m.respawnAt * 0.8) expr = 'squish';
+    }
+    var bp = mochiPos(m);
+    var blink = !m.pressT || m.pressT < 0 ? (Math.sin(animTime * 1.3 + m.ph * 3) > 0.985) : false;
+    drawMochi(bp.x, bp.y + dy, m.r, sx, sy, expr, m.isGolden, blink, alpha);
+  }
+
+  drawParticles();
+  for (var r = 0; r < ripples.length; r++) {
+    var rp = ripples[r], k = rp.t / 0.45;
+    ctx.strokeStyle = 'rgba(255,80,130,' + (0.6 * (1 - k)) + ')'; ctx.lineWidth = 5 * (1 - k) + 1;
+    ell(rp.x, rp.y, 20 + k * 70, 20 + k * 70); ctx.stroke();
+  }
+  for (var f = 0; f < floats.length; f++) {
+    var fl = floats[f], k2 = fl.t / fl.life;
+    ctx.save(); ctx.globalAlpha = k2 < 0.65 ? 1 : (1 - k2) / 0.35;
+    drawText(fl.txt, fl.x, fl.y - k2 * 52, fl.size, fl.color, 900, '#FFFFFF', 7);
+    ctx.restore();
+  }
+
+  drawText(BRAND_NAME, W * 0.5, 52, fitSize(BRAND_NAME, W - 150, 28, 900), '#7A2E4D', 900, '#FFFFFF', 6);
+  drawFlavorDex(W * 0.5, 100, true);
+  drawText(popCount + ' popped', W * 0.5, 134, 13, '#B04B70', 800);
+}
+
+function drawEndcard() {
+  var g = ctx.createRadialGradient(W * 0.5, H * 0.36, 20, W * 0.5, H * 0.5, Math.max(W, H) * 0.85);
+  g.addColorStop(0, '#FFFDF8'); g.addColorStop(0.55, '#FFE8F0'); g.addColorStop(1, '#FFC3D8');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  var pillW = clamp(BRAND_NAME.length * 12 + 44, 150, W - 140);
+  rr((W - pillW) * 0.5, 54, pillW, 40, 20); ctx.fillStyle = '#FF5C8A'; ctx.fill();
+  drawText(BRAND_NAME, W * 0.5, 75, 20, '#FFFFFF', 900);
+
+  var title = 'Pop Every Flavor!';
+  drawText(title, W * 0.5, H * 0.21, fitSize(title, W - 56, H < W ? 34 : 38, 900), '#6B2342', 900, '#FFFFFF', 7);
+
+  // Hero lineup: 5 mini mochi in an arc, golden crowned mochi larger in center
+  var cy = H < W ? H * 0.52 : H * 0.48;
+  var r = clamp(Math.min(W * 0.125, H * 0.085), 34, 66);
+  var span = Math.min(W * 0.38, r * 3.6);
+  for (var j = 0; j < 5; j++) {
+    var off = j - 2;
+    var mx = W * 0.5 + off * (span / 2);
+    var arc = Math.abs(off) * Math.abs(off) * r * 0.14;
+    var my = cy + arc - (j === 2 ? r * 0.55 : 0) + Math.sin(animTime * 3 + j) * 4;
+    drawMochi(mx, my, j === 2 ? r * 1.22 : r * 0.95, 1, 1, 'smile', j === 2, false, 1);
+  }
+
+  // Lit flavor dex showing full collection
+  var saved = collected.slice();
+  collected = [true, true, true, true, true, true];
+  drawFlavorDex(W * 0.5, cy + r * 1.85, true);
+  collected = saved;
+
+  drawText('Can you find the Golden Secret?', W * 0.5, cy + r * 2.85, fitSize('Can you find the Golden Secret?', W - 56, 15, 700), '#A8456A', 700);
+
+  // CTA button
+  var rct = ctaRect, pulse = 1 + 0.025 * Math.sin(animTime * 4.5);
+  ctx.save();
+  ctx.translate(rct.x + rct.w * 0.5, rct.y + rct.h * 0.5); ctx.scale(pulse, pulse); ctx.translate(-(rct.x + rct.w * 0.5), -(rct.y + rct.h * 0.5));
+  rr(rct.x, rct.y + 8, rct.w, rct.h, 39); ctx.fillStyle = '#B81D5B'; ctx.fill();
+  rr(rct.x, rct.y, rct.w, rct.h, 39);
+  var bg = ctx.createLinearGradient(0, rct.y, 0, rct.y + rct.h);
+  bg.addColorStop(0, '#FF6B9E'); bg.addColorStop(1, '#EC297B');
+  ctx.fillStyle = bg; ctx.fill(); ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 4; ctx.stroke();
+  var sh = (animTime % 2.6) / 2.6;
+  if (sh < 0.45) {
+    var sx2 = rct.x - 60 + (sh / 0.45) * (rct.w + 120);
+    ctx.save(); rr(rct.x, rct.y, rct.w, rct.h, 39); ctx.clip();
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.beginPath(); ctx.moveTo(sx2, rct.y - 10); ctx.lineTo(sx2 + 28, rct.y - 10); ctx.lineTo(sx2 - 12, rct.y + rct.h + 10); ctx.lineTo(sx2 - 40, rct.y + rct.h + 10); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  drawText('Play Now', rct.x + rct.w * 0.5 - 8, rct.y + rct.h * 0.5 + 1, 30, '#FFFFFF', 900, 'rgba(130,10,60,0.28)', 4);
+  var ax = rct.x + rct.w - 42, ay = rct.y + rct.h * 0.5;
+  ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(ax - 7, ay - 8); ctx.lineTo(ax + 2, ay); ctx.lineTo(ax - 7, ay + 8); ctx.stroke();
+  ctx.restore();
+}
+
+function drawPreviewModal() {
+  if (!previewModal) return;
+  ctx.fillStyle = 'rgba(35,12,25,0.55)'; ctx.fillRect(0, 0, W, H);
+  var cw = Math.min(W - 64, 340), ch = 240, cx = (W - cw) * 0.5, cy = H * 0.5 - ch * 0.5 - 20;
+  rr(cx, cy + 8, cw, ch, 28); ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.fill();
+  rr(cx, cy, cw, ch, 28); ctx.fillStyle = '#FFFFFF'; ctx.fill();
+  ell(W * 0.5, cy + 54, 26, 26); ctx.fillStyle = '#22C55E'; ctx.fill();
+  ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(W * 0.5 - 11, cy + 54); ctx.lineTo(W * 0.5 - 3, cy + 62); ctx.lineTo(W * 0.5 + 12, cy + 45); ctx.stroke();
+  drawText('CTA Triggered', W * 0.5, cy + 106, 23, '#1F2937', 900);
+  drawText('Store Redirect Simulated', W * 0.5, cy + 136, 15, '#6B7280', 700);
+  drawText('in Preview', W * 0.5, cy + 157, 15, '#6B7280', 700);
+  var r = backRect;
+  rr(r.x, r.y, r.w, r.h, 26); ctx.fillStyle = '#FF5C8A'; ctx.fill();
+  drawText('Back', W * 0.5, r.y + r.h * 0.5 + 1, 21, '#FFFFFF', 900);
+}
+
+var lastNow = performance.now();
+var autoPopTimes = [1.0, 2.5];
+function loop(now) {
+  var dt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000)); lastNow = now;
+  animTime += dt;
+  if (adTimerActive && !gamePaused && !previewModal) playTime += dt;
+
+  if (state === 'play' && !previewModal) {
+    // Silent auto-demo pop in first 3s to attract taps
+    if (autoPopTimes.length && playTime >= autoPopTimes[0] && popCount < 5) {
+      autoPopTimes.shift();
+      var cand = mochis[0];
+      for (var k = 0; k < mochis.length; k++) if (!(mochis[k].pressT >= 0 && mochis[k].pressT < mochis[k].respawnAt)) { cand = mochis[k]; break; }
+      popMochi(cand, true);
+    }
+    for (var i = 0; i < mochis.length; i++) {
+      var m = mochis[i];
+      m.spawnT = Math.min(1, m.spawnT + dt * 3.5);
+      if (m.pressT >= 0) {
+        m.pressT += dt;
+        if (m.respawnAt && m.pressT >= m.respawnAt && m.flavor !== m.nextFlavor && m.nextFlavor != null) {
+          // Brief scale-in refresh with new flavor after rebound completes
+          if (!m.switched) { m.flavor = m.nextFlavor; m.switched = true; }
+        }
+        if (m.pressT > (m.respawnAt || 0.6) + 0.25) { m.pressT = -1; m.switched = false; }
+      }
+    }
+    if (playTime >= ENDCARD_TIME) showEndcard();
+  }
+
+  for (var p = particles.length - 1; p >= 0; p--) {
+    var pt = particles[p]; pt.t += dt;
+    if (pt.t >= pt.life) { particles.splice(p, 1); continue; }
+    pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 820 * dt;
+  }
+  for (var s = splats.length - 1; s >= 0; s--) { splats[s].t += dt; if (splats[s].t > splats[s].life) splats.splice(s, 1); }
+  for (var r = ripples.length - 1; r >= 0; r--) { ripples[r].t += dt; if (ripples[r].t > 0.5) ripples.splice(r, 1); }
+  for (var f = floats.length - 1; f >= 0; f--) { floats[f].t += dt; if (floats[f].t > floats[f].life) floats.splice(f, 1); }
+
+  if (state === 'endcard') { drawEndcard(); drawPreviewModal(); }
+  else { drawPlay(); drawPreviewModal(); }
+  requestAnimationFrame(loop);
+}
+
+window.__getAdLayout = function () {
+  computeLayout();
+  return { w: W, h: H, state: state, playTime: playTime, popCount: popCount, cta: ctaRect, back: backRect, modalOpen: previewModal, audio: actx ? actx.state : 'none', network: AD_NETWORK };
+};
+window.__restartAd = restartAd;
+
+resize();
+if (/[?&]autoplay=1/.test(location.search)) {
+  setTimeout(function () { handleTap(W * 0.4, H * 0.5); }, 600);
+  setTimeout(function () { handleTap(W * 0.6, H * 0.55); }, 1300);
+  setTimeout(function () { handleTap(W * 0.5, H * 0.5); }, 2000);
+}
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
